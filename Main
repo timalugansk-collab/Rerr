@@ -1,0 +1,346 @@
+import pygame, random, sys, math
+
+pygame.init()
+W, H = 480, 800
+screen = pygame.display.set_mode((W, H))
+pygame.display.set_caption("Neon Racer 64")
+clock = pygame.time.Clock()
+
+# --- 64px палитра (неон, ночь) ---
+BLACK   = (8, 8, 16)
+NIGHT   = (18, 14, 34)
+ROAD    = (28, 26, 44)
+GRASS   = (12, 20, 30)
+NEON_P  = (255, 40, 180)   # розовый неон
+NEON_C  = (40, 220, 255)   # циан
+NEON_Y  = (255, 220, 40)
+WHITE   = (235, 235, 245)
+RED     = (230, 50, 70)
+BLUE    = (60, 120, 240)
+GRAY    = (90, 90, 110)
+
+# 64px шрифт (моноширинный, крупный)
+FONT  = pygame.font.SysFont("monospace", 22, bold=True)
+BIG   = pygame.font.SysFont("monospace", 44, bold=True)
+SMALL = pygame.font.SysFont("monospace", 16, bold=True)
+
+# --- Перспектива ---
+HORIZON = H // 3
+ROAD_TOP_W = 50
+ROAD_BOTTOM_W = 440
+CENTER = W // 2
+
+def road_width_at(y):
+    t = (y - HORIZON) / (H - HORIZON)
+    t = max(0.0, min(1.0, t))
+    return ROAD_TOP_W + (ROAD_BOTTOM_W - ROAD_TOP_W) * t
+
+def lerp(a, b, t): return a + (b - a) * t
+
+# --- Рисование дороги ---
+def draw_road(scroll):
+    pygame.draw.rect(screen, GRASS, (0, 0, W, H))
+    pygame.draw.rect(screen, NIGHT, (0, 0, W, HORIZON))
+
+    # звёзды
+    random.seed(42)
+    for i in range(40):
+        sx = random.randint(0, W)
+        sy = random.randint(0, HORIZON - 10)
+        screen.set_at((sx, sy), WHITE if i % 3 else NEON_C)
+
+    # неоновые огни на горизонте
+    for i in range(6):
+        gx = 40 + i * 80
+        pygame.draw.rect(screen, NEON_P if i % 2 else NEON_C,
+                         (gx, HORIZON - 18, 8, 18))
+
+    # трава-полосы (движение)
+    for i in range(8):
+        y = HORIZON + ((i * 60 + scroll) % (H - HORIZON))
+        t = (y - HORIZON) / (H - HORIZON)
+        w = road_width_at(y)
+        pygame.draw.line(screen, (18, 30, 40),
+                         (0, y), (CENTER - w // 2, y), 2)
+        pygame.draw.line(screen, (18, 30, 40),
+                         (CENTER + w // 2, y), (W, y), 2)
+
+    # дорога
+    top_l, top_r = CENTER - ROAD_TOP_W//2, CENTER + ROAD_TOP_W//2
+    bot_l, bot_r = CENTER - ROAD_BOTTOM_W//2, CENTER + ROAD_BOTTOM_W//2
+    pygame.draw.polygon(screen, ROAD,
+        [(top_l, HORIZON), (top_r, HORIZON), (bot_r, H), (bot_l, H)])
+
+    # неоновые бордюры
+    pygame.draw.line(screen, NEON_P, (top_l, HORIZON), (bot_l, H), 3)
+    pygame.draw.line(screen, NEON_C, (top_r, HORIZON), (bot_r, H), 3)
+
+    # центральная разметка (пунктир)
+    for i in range(10):
+        y1 = HORIZON + ((i * 80 + scroll) % (H - HORIZON))
+        y2 = y1 + 40
+        if y2 > H: continue
+        w1, w2 = road_width_at(y1), road_width_at(y2)
+        pygame.draw.polygon(screen, NEON_Y,
+            [(CENTER - w1*0.02, y1), (CENTER + w1*0.02, y1),
+             (CENTER + w2*0.02, y2), (CENTER - w2*0.02, y2)])
+
+# --- Машина (пиксель-арт 64) ---
+def draw_car(x, y, scale, color, is_player=False, tilt=0):
+    w = int(64 * scale)
+    h = int(96 * scale)
+    if w < 6 or h < 8: return
+
+    # тень
+    pygame.draw.ellipse(screen, BLACK, (x - w//2 - 2, y - 3, w + 4, 10))
+
+    # кузов
+    pygame.draw.rect(screen, color,
+                     (x - w//2, y - h, w, h), border_radius=max(2, int(6*scale)))
+    # тёмная крыша
+    dark = tuple(max(0, c-60) for c in color)
+    pygame.draw.rect(screen, dark,
+                     (x - w//3, y - h + h//4, (w//3)*2, h//3),
+                     border_radius=max(2, int(4*scale)))
+    # лобовое (неон)
+    glass = NEON_C if is_player else (170, 190, 220)
+    pygame.draw.rect(screen, glass,
+                     (x - w//3 + 2, y - h + h//4 + 2,
+                      (w//3)*2 - 4, h//3 - 4))
+    # фары
+    pygame.draw.rect(screen, NEON_Y,
+                     (x - w//2 + 3, y - 7, w//5, 5))
+    pygame.draw.rect(screen, NEON_Y,
+                     (x + w//2 - 3 - w//5, y - 7, w//5, 5))
+    # неон-подсветка днища (только у игрока)
+    if is_player:
+        pygame.draw.line(screen, NEON_P,
+                         (x - w//2 + 4, y - 2), (x + w//2 - 4, y - 2), 2)
+
+def draw_particles(parts):
+    for p in parts:
+        a = max(0, min(255, int(255 * p["life"] / p["max_life"])))
+        col = (p["color"][0], p["color"][1], p["color"][2])
+        s = pygame.Surface((p["size"], p["size"]), pygame.SRCALPHA)
+        s.fill((*col, a))
+        screen.blit(s, (p["x"], p["y"]))
+
+# --- Кнопки для тача ---
+BTN_LEFT  = pygame.Rect(20, H - 110, 110, 90)
+BTN_RIGHT = pygame.Rect(W - 130, H - 110, 110, 90)
+BTN_NITRO = pygame.Rect(W//2 - 55, H - 110, 110, 90)
+
+def draw_buttons(nitro_active):
+    for r, label, col in [(BTN_LEFT, "<", NEON_C),
+                          (BTN_RIGHT, ">", NEON_C),
+                          (BTN_NITRO, "N2O", NEON_P if nitro_active else GRAY)]:
+        pygame.draw.rect(screen, (0,0,0,120), r, border_radius=10)
+        pygame.draw.rect(screen, col, r, 3, border_radius=10)
+        txt = FONT.render(label, True, col)
+        screen.blit(txt, (r.centerx - txt.get_width()//2,
+                          r.centery - txt.get_height()//2))
+
+# --- Игра ---
+def main():
+    state = "menu"   # menu | play | over
+    player_x = CENTER
+    player_y = H - 150
+    speed = 6.0
+    scroll = 0.0
+    score = 0
+    best = 0
+    nitro = 100.0
+    nitro_active = False
+    enemies = []
+    particles = []
+    spawn_timer = 0
+    tilt = 0.0
+    touch_start = None
+    touch_x = None
+
+    def reset():
+        nonlocal player_x, speed, scroll, score, nitro, enemies, particles, spawn_timer
+        player_x = CENTER
+        speed = 6.0
+        scroll = 0.0
+        score = 0
+        nitro = 100.0
+        enemies = []
+        particles = []
+        spawn_timer = 0
+
+    while True:
+        dt = clock.tick(60)
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit(); sys.exit()
+            if event.type == pygame.FINGERDOWN:
+                fx, fy = event.x * W, event.y * H
+                touch_start = (fx, fy)
+                if state == "menu":
+                    state = "play"; reset()
+                elif state == "over":
+                    state = "play"; reset()
+                elif state == "play":
+                    if BTN_NITRO.collidepoint(fx, fy):
+                        nitro_active = True
+                    else:
+                        touch_x = fx
+            if event.type == pygame.FINGERMOTION:
+                touch_x = event.x * W
+            if event.type == pygame.FINGERUP:
+                nitro_active = False
+                touch_x = None
+            # mouse fallback (для тестов на ПК)
+            if event.type == pygame.MOUSEBUTTONDOWN:
+                mx, my = event.pos
+                if state != "play":
+                    state = "play"; reset()
+                else:
+                    if BTN_NITRO.collidepoint(mx, my):
+                        nitro_active = True
+                    else:
+                        touch_x = mx
+            if event.type == pygame.MOUSEBUTTONUP:
+                nitro_active = False
+                touch_x = None
+            if event.type == pygame.KEYDOWN:
+                if state == "menu" and event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                    state = "play"; reset()
+                if state == "over" and event.key in (pygame.K_SPACE, pygame.K_RETURN):
+                    state = "play"; reset()
+                if event.key == pygame.K_LSHIFT:
+                    nitro_active = True
+            if event.type == pygame.KEYUP:
+                if event.key == pygame.K_LSHIFT:
+                    nitro_active = False
+
+        # --- ЛОГИКА ---
+        if state == "play":
+            keys = pygame.key.get_pressed()
+            spd_mult = 1.8 if (nitro_active and nitro > 0) else 1.0
+
+            if keys[pygame.K_LEFT]:  player_x -= 9
+            if keys[pygame.K_RIGHT]: player_x += 9
+
+            if touch_x is not None:
+                diff = touch_x - player_x
+                player_x += max(-12, min(12, diff * 0.4))
+
+            # границы
+            rw = road_width_at(player_y)
+            player_x = max(CENTER - rw//2 + 32, min(CENTER + rw//2 - 32, player_x))
+
+            # нитро
+            if nitro_active and nitro > 0:
+                nitro -= 1.2
+                # частицы нитро
+                for _ in range(3):
+                    particles.append({
+                        "x": player_x + random.randint(-20, 20),
+                        "y": player_y - random.randint(5, 40),
+                        "vx": random.uniform(-1, 1),
+                        "vy": random.uniform(2, 6),
+                        "life": 18, "max_life": 18,
+                        "size": random.randint(2, 4),
+                        "color": NEON_P if random.random() < 0.5 else NEON_C
+                    })
+            else:
+                nitro = min(100, nitro + 0.4)
+
+            # скорость
+            speed = min(speed + 0.002 * spd_mult, 22 * spd_mult)
+            scroll += speed
+            score += int(speed / 6 * spd_mult)
+
+            # спавн врагов
+            spawn_timer -= 1
+            if spawn_timer <= 0:
+                spawn_timer = max(20, 65 - int(speed))
+                rw_top = road_width_at(HORIZON + 10)
+                ex = CENTER + random.randint(-rw_top//2 + 10, rw_top//2 - 10)
+                enemies.append({
+                    "x": ex, "y": float(HORIZON + 5),
+                    "scale": 0.05,
+                    "color": random.choice([RED, (180, 40, 220), (220, 120, 40)])
+                })
+
+            # обновление врагов
+            for e in enemies:
+                e["y"] += speed * (e["scale"] * 2 + 0.4)
+                t = (e["y"] - HORIZON) / (H - HORIZON)
+                e["scale"] = max(0.05, t)
+
+            # столкновение
+            for e in enemies:
+                if abs(e["y"] - player_y) < 55 and \
+                   abs(e["x"] - player_x) < 40 * e["scale"] + 22:
+                    state = "over"
+                    best = max(best, score)
+
+            enemies[:] = [e for e in enemies if e["y"] < H + 50]
+
+            # наклон для визуала (спрайт не крутим, только HUD-эффект)
+            tilt = lerp(tilt, 0, 0.1)
+
+            # обновление частиц
+            for p in particles:
+                p["x"] += p["vx"]; p["y"] += p["vy"]; p["life"] -= 1
+            particles[:] = [p for p in particles if p["life"] > 0]
+
+        # --- ОТРИСОВКА ---
+        draw_road(scroll % 60)
+
+        # враги
+        for e in sorted(enemies, key=lambda z: z["scale"]):
+            draw_car(int(e["x"]), int(e["y"]), e["scale"], e["color"])
+
+        draw_particles(particles)
+        draw_car(int(player_x), player_y, 1.0, BLUE, is_player=True, tilt=tilt)
+
+        # HUD
+        if state in ("play", "over"):
+            screen.blit(FONT.render(f"SCORE {score}", True, WHITE), (12, 12))
+            screen.blit(FONT.render(f"{int(speed*10)} KM/H", True, NEON_Y),
+                        (W - 150, 12))
+            # нитро-бар
+            bar_w = 160
+            bx, by = W//2 - bar_w//2, 46
+            pygame.draw.rect(screen, (40,40,60), (bx, by, bar_w, 12), border_radius=6)
+            fill = int(bar_w * nitro / 100)
+            col = NEON_P if nitro_active else NEON_C
+            pygame.draw.rect(screen, col, (bx, by, fill, 12), border_radius=6)
+            screen.blit(SMALL.render("NITRO", True, WHITE), (bx - 55, by - 2))
+
+        if state == "play":
+            draw_buttons(nitro_active and nitro > 0)
+
+        # Меню
+        if state == "menu":
+            t1 = BIG.render("NEON", True, NEON_P)
+            t2 = BIG.render("RACER 64", True, NEON_C)
+            screen.blit(t1, (W//2 - t1.get_width()//2, H//2 - 120))
+            screen.blit(t2, (W//2 - t2.get_width()//2, H//2 - 60))
+            hint = FONT.render("TAP TO START", True, WHITE)
+            screen.blit(hint, (W//2 - hint.get_width()//2, H//2 + 40))
+            ctrl = SMALL.render("SWIPE / ARROWS  •  N2O button", True, GRAY)
+            screen.blit(ctrl, (W//2 - ctrl.get_width()//2, H//2 + 90))
+
+        # Game Over
+        if state == "over":
+            overlay = pygame.Surface((W, H), pygame.SRCALPHA)
+            overlay.fill((0, 0, 0, 160))
+            screen.blit(overlay, (0, 0))
+            t = BIG.render("GAME OVER", True, NEON_P)
+            screen.blit(t, (W//2 - t.get_width()//2, H//2 - 100))
+            s = FONT.render(f"SCORE: {score}", True, WHITE)
+            screen.blit(s, (W//2 - s.get_width()//2, H//2 - 20))
+            b = FONT.render(f"BEST: {best}", True, NEON_Y)
+            screen.blit(b, (W//2 - b.get_width()//2, H//2 + 20))
+            hint = FONT.render("TAP TO RETRY", True, NEON_C)
+            screen.blit(hint, (W//2 - hint.get_width()//2, H//2 + 80))
+
+        pygame.display.flip()
+
+if __name__ == "__main__":
+    main()
